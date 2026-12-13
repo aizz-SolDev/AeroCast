@@ -80,6 +80,84 @@ def get_local_ip():
         s.close()
     return IP
 
+
+def is_port_in_use(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return True
+    except Exception:
+        return False
+
+
+def clean_port_if_busy(port: int):
+    if not is_port_in_use(port):
+        return
+    try:
+        cmd = (
+            f'Get-NetTCPConnection -LocalPort {port} -ErrorAction SilentlyContinue | '
+            f'ForEach-Object {{ Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }}'
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        )
+    except Exception:
+        pass
+
+
+def start_tunnel_watchdog(port: int, base_dir: str, stop_event: threading.Event, proc_holder: list, on_url_ready=None, on_error=None):
+    """Jalankan cloudflared dengan auto-recovery jika terputus."""
+    cf_bin = os.path.join(base_dir, "cloudflared.exe")
+    if not os.path.exists(cf_bin):
+        cf_bin = r"C:\Program Files (x86)\cloudflared\cloudflared.exe"
+
+    log_path = os.path.join(base_dir, "tunnel.log")
+    tunnel_json = os.path.join(base_dir, "tunnel.json")
+    tunnel_tmp = os.path.join(base_dir, "tunnel.json.tmp")
+
+    while not stop_event.is_set():
+        try:
+            proc = subprocess.Popen(
+                [cf_bin, "tunnel", "--url", f"http://localhost:{port}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+            )
+            proc_holder[0] = proc
+            for line in iter(proc.stdout.readline, ''):
+                if stop_event.is_set():
+                    break
+                if "trycloudflare.com" in line:
+                    for part in line.split():
+                        if "trycloudflare.com" in part and part.startswith("https://"):
+                            url = part.strip()
+                            try:
+                                with open(tunnel_tmp, "w", encoding="utf-8") as f:
+                                    json.dump({"url": url}, f)
+                                os.replace(tunnel_tmp, tunnel_json)
+                            except Exception:
+                                pass
+                            try:
+                                with open(log_path, "a", encoding="utf-8") as lf:
+                                    lf.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Tunnel ready: {url}\n")
+                            except Exception:
+                                pass
+                            if on_url_ready:
+                                on_url_ready(url)
+                            break
+            proc.wait()
+        except Exception as ex:
+            if on_error and not stop_event.is_set():
+                on_error(str(ex))
+        finally:
+            proc_holder[0] = None
+
+        if stop_event.is_set():
+            break
+        stop_event.wait(4.0)
+
 ACCESS_PIN = "1234"
 
 # Resolution presets (label -> scale value sent to server)
@@ -92,10 +170,10 @@ RESOLUTION_PRESETS = {
 # --------------------------------------------------------------------------- #
 # GUI
 # --------------------------------------------------------------------------- #
-class MonitoringAppGUI:
+class AeroCastGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("MONITORING by aizztea")
+        self.root.title("AeroCast")
         self.root.geometry("480x800")
         self.root.resizable(False, False)
         self.root.configure(bg="#0f172a")
@@ -109,7 +187,9 @@ class MonitoringAppGUI:
             pass
 
         self.server_process = None
-        self.tunnel_process = None
+        self.tunnel_holder = [None]
+        self.stop_event = threading.Event()
+        self.client_ids = []
         self.local_ip = get_local_ip()
         self.port = 8765
         self.local_url = f"http://{self.local_ip}:{self.port}"
@@ -136,19 +216,19 @@ class MonitoringAppGUI:
             desktop = os.path.join(os.path.expanduser("~"), "Desktop")
             if not os.path.exists(desktop):
                 return
-            lnk_path = os.path.join(desktop, "Run MONITORING by aizztea.lnk")
+            lnk_path = os.path.join(desktop, "AeroCast.lnk")
             if os.path.exists(lnk_path):
                 return
-            base_dir = os.path.dirname(os.path.abspath(__file__))
-            bat_path = os.path.join(base_dir, "Run MONITORING by aizztea.bat")
+            base_dir = get_app_dir()
+            target_path = sys.executable if getattr(sys, 'frozen', False) else os.path.join(base_dir, "Run AeroCast.bat")
             icon_path = os.path.join(base_dir, "icon.ico")
             ps_script = (
                 f'$sh = New-Object -ComObject WScript.Shell; '
                 f'$s = $sh.CreateShortcut(\'{lnk_path}\'); '
-                f'$s.TargetPath = \'{bat_path}\'; '
+                f'$s.TargetPath = \'{target_path}\'; '
                 f'$s.WorkingDirectory = \'{base_dir}\'; '
                 f'$s.IconLocation = \'{icon_path},0\'; '
-                f'$s.Description = \'MONITORING by aizztea - Remote Desktop\'; '
+                f'$s.Description = \'AeroCast - Smart Remote Screen Mirroring\'; '
                 f'$s.Save()'
             )
             subprocess.Popen(
@@ -162,23 +242,9 @@ class MonitoringAppGUI:
     # UI setup
     # ----------------------------------------------------------------------- #
     def setup_ui(self):
-        # Canvas background (foto kucing bg_next.jpg dengan overlay gelap)
+        # Canvas background (clean dark slate)
         bg_canvas = tk.Canvas(self.root, width=480, height=800, highlightthickness=0, bd=0, bg="#0f172a")
         bg_canvas.pack(fill="both", expand=True)
-
-        bg_path = os.path.join(get_app_dir(), "bg_next.jpg")
-        if not os.path.exists(bg_path) and getattr(sys, '_MEIPASS', None):
-            bg_path = os.path.join(sys._MEIPASS, "bg_next.jpg")
-        if os.path.exists(bg_path):
-            try:
-                raw_bg = Image.open(bg_path).convert("RGBA")
-                fitted = ImageOps.fit(raw_bg, (480, 800), Image.Resampling.LANCZOS)
-                overlay = Image.new("RGBA", (480, 800), (15, 23, 42, 130))
-                blended = Image.alpha_composite(fitted, overlay).convert("RGB")
-                self.bg_photo = ImageTk.PhotoImage(blended)
-                bg_canvas.create_image(0, 0, anchor="nw", image=self.bg_photo)
-            except Exception:
-                pass
 
         # Header
         header = tk.Frame(bg_canvas, bg="#1e293b", height=75)
@@ -186,14 +252,14 @@ class MonitoringAppGUI:
 
         tk.Label(
             header,
-            text="📱 MONITORING by aizztea",
+            text="📱 AeroCast",
             font=("Segoe UI", 16, "bold"),
             fg="#f8fafc", bg="#1e293b"
         ).pack(pady=(12, 2))
 
         tk.Label(
             header,
-            text="Remote Control & Monitor iPhone 13 / Android",
+            text="Remote Control & Screen Mirroring — Smart Auto-Connect",
             font=("Segoe UI", 9),
             fg="#38bdf8", bg="#1e293b"
         ).pack(pady=(0, 10))
@@ -203,7 +269,7 @@ class MonitoringAppGUI:
         status_box.pack(fill="x", padx=24, pady=(12, 10))
         self.status_dot = tk.Label(
             status_box,
-            text="● SERVER LIVE & DUAL-LINK AKTIF",
+            text="● AEROCAST AUTO-CONNECT AKTIF",
             font=("Segoe UI", 10, "bold"),
             fg="#22c55e", bg="#1e293b"
         )
@@ -231,19 +297,11 @@ class MonitoringAppGUI:
         btn_row.pack(fill="x", pady=(8, 0))
 
         tk.Button(
-            btn_row, text="📋 Salin Link WiFi",
+            btn_row, text="📋 Salin Link AeroCast",
             font=("Segoe UI", 9, "bold"), bg="#2563eb", fg="#ffffff",
             activebackground="#1d4ed8", relief="flat", cursor="hand2",
-            command=self.copy_local_url
-        ).pack(side="left", fill="x", expand=True, padx=(0, 4), ipady=5)
-
-        self.copy_tunnel_btn = tk.Button(
-            btn_row, text="🌐 Salin Link Luar",
-            font=("Segoe UI", 9, "bold"), bg="#7c3aed", fg="#ffffff",
-            activebackground="#6d28d9", relief="flat", cursor="hand2",
-            command=self.copy_tunnel_url, state="disabled"
-        )
-        self.copy_tunnel_btn.pack(side="right", fill="x", expand=True, padx=(4, 0), ipady=5)
+            command=self.copy_active_url
+        ).pack(fill="x", ipady=5)
 
         # PIN
         tk.Label(
@@ -252,24 +310,18 @@ class MonitoringAppGUI:
             font=("Segoe UI", 10, "bold"), fg="#facc15", bg="#0f172a", padx=10, pady=2
         ).pack(pady=6)
 
-        # Jalur akses
+        # Jalur akses (Unified Smart Auto-Connect)
         dual_box = tk.LabelFrame(
-            bg_canvas, text=" Jalur Akses Remote ",
+            bg_canvas, text=" Jalur Auto-Connect ",
             font=("Segoe UI", 9, "bold"), fg="#94a3b8", bg="#0f172a", padx=10, pady=8
         )
         dual_box.pack(fill="x", padx=24, pady=4)
 
-        self.local_status_lbl = tk.Label(
-            dual_box, text=f"• Jalur WiFi Kantor/Kos: {self.local_url}",
-            font=("Segoe UI", 8), fg="#22c55e", bg="#0f172a", anchor="w"
-        )
-        self.local_status_lbl.pack(fill="x")
-
-        self.tunnel_status_lbl = tk.Label(
-            dual_box, text="• Jalur Luar Kantor: Menyiapkan Cloudflare Tunnel...",
+        self.auto_status_lbl = tk.Label(
+            dual_box, text="● Wi-Fi Lokal aktif · Menyiapkan Auto-Connect Internet...",
             font=("Segoe UI", 8), fg="#eab308", bg="#0f172a", anchor="w"
         )
-        self.tunnel_status_lbl.pack(fill="x")
+        self.auto_status_lbl.pack(fill="x")
 
         # ------------------------------------------------------------------- #
         # Settings box (resolusi + audio)
@@ -381,7 +433,8 @@ class MonitoringAppGUI:
         scale = RESOLUTION_PRESETS.get(label, 0.75)
         try:
             requests.post(
-                f'http://{self.local_ip}:{self.port}/api/settings',
+                f'http://127.0.0.1:{self.port}/api/settings',
+                headers={"X-Host-Token": server.HOST_SECRET},
                 json={"scale": scale}, timeout=3
             )
         except Exception:
@@ -405,16 +458,21 @@ class MonitoringAppGUI:
         """Fetch connected clients from server and update the listbox."""
         try:
             resp = requests.get(
-                f'http://{self.local_ip}:{self.port}/api/clients', timeout=5
+                f'http://127.0.0.1:{self.port}/api/clients',
+                headers={"X-Host-Token": server.HOST_SECRET},
+                timeout=5
             )
             if resp.status_code == 200:
                 clients = resp.json()
                 self.clients_listbox.delete(0, tk.END)
+                self.client_ids = []
                 if clients:
                     for c in clients:
+                        cid = c.get('id', c.get('ip', '?'))
                         ip = c.get('ip', '?')
                         ssid = c.get('ssid', 'Unknown')
                         device = c.get('device', 'Unknown')
+                        self.client_ids.append(cid)
                         self.clients_listbox.insert(
                             tk.END, f"  {device}  |  {ip}  |  {ssid}"
                         )
@@ -429,17 +487,18 @@ class MonitoringAppGUI:
         if not sel:
             messagebox.showinfo("Info", "Pilih perangkat dari daftar terlebih dahulu.")
             return
-        entry = self.clients_listbox.get(sel[0])
-        # Format: "  Device  |  IP  |  SSID"
-        parts = [p.strip() for p in entry.split("|")]
-        if len(parts) < 2:
+        idx = sel[0]
+        if idx >= len(self.client_ids):
             return
-        ip = parts[1].strip()
+        cid = self.client_ids[idx]
         try:
+            from urllib.parse import quote
             requests.delete(
-                f'http://{self.local_ip}:{self.port}/api/clients/{ip}', timeout=3
+                f'http://127.0.0.1:{self.port}/api/clients/{quote(cid, safe="")}',
+                headers={"X-Host-Token": server.HOST_SECRET},
+                timeout=3
             )
-            messagebox.showinfo("Disconnect", f"Perangkat {ip} telah di-remove.")
+            messagebox.showinfo("Disconnect", f"Perangkat {cid} telah diputus.")
             self.update_clients()
         except Exception as e:
             messagebox.showerror("Error", str(e))
@@ -455,30 +514,17 @@ class MonitoringAppGUI:
         self.qr_img = ImageTk.PhotoImage(img)
         self.qr_label.config(image=self.qr_img)
 
-    def copy_local_url(self):
+    def copy_active_url(self):
+        url = self.tunnel_url or self.local_url
         self.root.clipboard_clear()
-        self.root.clipboard_append(self.local_url)
-        messagebox.showinfo("Berhasil", "Link WiFi berhasil disalin ke clipboard!")
-
-    def copy_tunnel_url(self):
-        if self.tunnel_url:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(self.tunnel_url)
-            messagebox.showinfo("Berhasil", "Link Luar Kantor (Cloudflare) berhasil disalin!")
+        self.root.clipboard_append(url)
+        messagebox.showinfo("Berhasil", "Link AeroCast berhasil disalin ke clipboard!")
 
     # ----------------------------------------------------------------------- #
     # Port cleanup
     # ----------------------------------------------------------------------- #
     def clean_port(self, port):
-        try:
-            cmd = (
-                f'powershell -Command "Get-NetTCPConnection -LocalPort {port} '
-                f'-ErrorAction SilentlyContinue | ForEach-Object '
-                f'{{ Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }}"'
-            )
-            subprocess.run(cmd, shell=True, capture_output=True)
-        except Exception:
-            pass
+        clean_port_if_busy(port)
 
     # ----------------------------------------------------------------------- #
     # Backend services
@@ -494,7 +540,7 @@ class MonitoringAppGUI:
                 config = uvicorn.Config(server.app, host="0.0.0.0", port=self.port, log_config=None)
                 self.uvicorn_server = uvicorn.Server(config)
                 self.uvicorn_server.run()
-            except Exception as ex:
+            except Exception:
                 try:
                     with open(os.path.join(base_dir, "server_error.log"), "w", encoding="utf-8") as f:
                         import traceback
@@ -505,51 +551,28 @@ class MonitoringAppGUI:
         self.server_thread = threading.Thread(target=run_fastapi_server, daemon=True)
         self.server_thread.start()
 
-        def launch_tunnel():
-            try:
-                cf_bin = os.path.join(base_dir, "cloudflared.exe")
-                if not os.path.exists(cf_bin):
-                    cf_bin = r"C:\Program Files (x86)\cloudflared\cloudflared.exe"
+        def _on_url(url: str):
+            self.tunnel_url = url
+            self.root.after(0, self.on_tunnel_ready)
 
-                self.tunnel_process = subprocess.Popen(
-                    [cf_bin, "tunnel", "--url", f"http://localhost:{self.port}"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        def _on_err(err_str: str):
+            self.root.after(
+                0,
+                lambda: self.auto_status_lbl.config(
+                    text=f"● Wi-Fi Lokal aktif · Tunnel error ({err_str})", fg="#eab308"
                 )
+            )
 
-                for line in iter(self.tunnel_process.stdout.readline, ''):
-                    if "trycloudflare.com" in line:
-                        for part in line.split():
-                            if "trycloudflare.com" in part and part.startswith("https://"):
-                                self.tunnel_url = part.strip()
-                                self.root.after(0, self.on_tunnel_ready)
-                                break
-                        if self.tunnel_url:
-                            break
-            except Exception as ex:
-                err_str = str(ex)
-                self.root.after(
-                    0,
-                    lambda: self.tunnel_status_lbl.config(
-                        text=f"• Jalur Luar: Error ({err_str})", fg="#ef4444"
-                    )
-                )
-
-        threading.Thread(target=launch_tunnel, daemon=True).start()
+        threading.Thread(
+            target=start_tunnel_watchdog,
+            args=(self.port, base_dir, self.stop_event, self.tunnel_holder, _on_url, _on_err),
+            daemon=True,
+        ).start()
 
     def on_tunnel_ready(self):
-        self.tunnel_status_lbl.config(
-            text=f"• Jalur Luar Kantor: {self.tunnel_url} (Ready)", fg="#22c55e"
+        self.auto_status_lbl.config(
+            text="● Auto-Connect Aktif (Wi-Fi Kos, Data Seluler & Jaringan Luar)", fg="#22c55e"
         )
-        self.copy_tunnel_btn.config(state="normal")
-        try:
-            base_dir = get_app_dir()
-            with open(os.path.join(base_dir, "tunnel.json"), "w") as f:
-                json.dump({"url": self.tunnel_url}, f)
-        except Exception:
-            pass
         self.render_qr(self.tunnel_url)
         self.url_entry.config(state="normal")
         self.url_entry.delete(0, tk.END)
@@ -559,8 +582,8 @@ class MonitoringAppGUI:
     # ----------------------------------------------------------------------- #
     # Check Update & Auto-Update 1-Klik
     # ----------------------------------------------------------------------- #
-    REMOTE_VERSION_URL = "https://raw.githubusercontent.com/aizz-SolDev/monitoring-app/main/VERSION.txt"
-    DIRECT_UPDATE_URL  = "https://github.com/aizz-SolDev/monitoring-app/releases/latest/download/Setup_MONITORING_by_aizztea.exe"
+    REMOTE_VERSION_URL = "https://raw.githubusercontent.com/aizz-SolDev/AeroCast/main/VERSION.txt"
+    DIRECT_UPDATE_URL  = "https://github.com/aizz-SolDev/AeroCast/releases/latest/download/Setup_AeroCast.exe"
 
     def manual_check_update(self):
         self.check_update_btn.config(state="disabled", text="⏳ Mengecek...")
@@ -620,7 +643,7 @@ class MonitoringAppGUI:
         def _download():
             import tempfile
             try:
-                tmp_exe = os.path.join(tempfile.gettempdir(), "Setup_MONITORING_by_aizztea.exe")
+                tmp_exe = os.path.join(tempfile.gettempdir(), "Setup_AeroCast.exe")
                 with requests.get(self.DIRECT_UPDATE_URL, stream=True, timeout=30) as resp:
                     resp.raise_for_status()
                     total = int(resp.headers.get("content-length", 0))
@@ -651,11 +674,13 @@ class MonitoringAppGUI:
 
         threading.Thread(target=_download, daemon=True).start()
 
-    def on_close(self):        # Kembalikan pengaturan sleep normal
+    def on_close(self):
+        # Kembalikan pengaturan sleep normal
         allow_sleep()
-        if self.tunnel_process:
+        self.stop_event.set()
+        if self.tunnel_holder[0]:
             try:
-                self.tunnel_process.terminate()
+                self.tunnel_holder[0].terminate()
             except Exception:
                 pass
         if hasattr(self, 'uvicorn_server') and self.uvicorn_server:
@@ -686,17 +711,7 @@ def run_aistudio_desktop():
     port = 8765
     base_dir = get_app_dir()
 
-    # Clean port 8765
-    try:
-        cmd = (
-            f'powershell -Command "Get-NetTCPConnection -LocalPort {port} '
-            f'-ErrorAction SilentlyContinue | ForEach-Object '
-            f'{{ Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }}"'
-        )
-        subprocess.run(cmd, shell=True, capture_output=True)
-    except Exception:
-        pass
-
+    clean_port_if_busy(port)
     prevent_sleep()
 
     # Remove stale tunnel.json before launching cloudflared
@@ -718,59 +733,42 @@ def run_aistudio_desktop():
             pass
     threading.Thread(target=_run_srv, daemon=True).start()
 
-    # Start Cloudflare Tunnel
+    # Start Cloudflare Tunnel with auto-recovery watchdog
+    stop_event = threading.Event()
     tunnel_proc = [None]
-    def _run_tunnel():
-        try:
-            cf_bin = os.path.join(base_dir, "cloudflared.exe")
-            if not os.path.exists(cf_bin):
-                cf_bin = r"C:\Program Files (x86)\cloudflared\cloudflared.exe"
-            tunnel_proc[0] = subprocess.Popen(
-                [cf_bin, "tunnel", "--url", f"http://localhost:{port}"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-            )
-            for line in iter(tunnel_proc[0].stdout.readline, ''):
-                if "trycloudflare.com" in line:
-                    for part in line.split():
-                        if "trycloudflare.com" in part and part.startswith("https://"):
-                            with open(os.path.join(base_dir, "tunnel.json"), "w", encoding="utf-8") as f:
-                                json.dump({"url": part.strip()}, f)
-                            break
-                    break
-        except Exception:
-            pass
-    threading.Thread(target=_run_tunnel, daemon=True).start()
+    threading.Thread(
+        target=start_tunnel_watchdog,
+        args=(port, base_dir, stop_event, tunnel_proc),
+        daemon=True,
+    ).start()
 
-    # Wait for FastAPI to be ready
-    for _ in range(30):
+    # Wait for FastAPI to be ready (0.1s polling, max 6s)
+    for _ in range(60):
         try:
             r = requests.get(
-                f"http://127.0.0.1:{port}/api/host-info",
-                headers={"X-Host-Token": server.HOST_SECRET},
-                timeout=1,
+                f"http://127.0.0.1:{port}/api/health",
+                timeout=0.5,
             )
             if r.status_code == 200:
                 break
         except Exception:
-            time.sleep(0.25)
+            time.sleep(0.1)
 
     browser_exe = find_app_browser()
     if browser_exe:
-        profile_dir = os.path.join(os.environ.get("LOCALAPPDATA", base_dir), "MONITORING_by_aizztea", "app_profile")
+        profile_dir = os.path.join(os.environ.get("LOCALAPPDATA", base_dir), "AeroCast", "app_profile")
         os.makedirs(profile_dir, exist_ok=True)
         ui_proc = subprocess.Popen([
             browser_exe,
             f"--app=http://127.0.0.1:{port}/?host=1&ht={server.HOST_SECRET}",
             f"--user-data-dir={profile_dir}",
-            "--window-size=1280,840",
+            "--window-size=780,540",
             "--no-first-run",
             "--no-default-browser-check",
         ])
         ui_proc.wait()
         allow_sleep()
+        stop_event.set()
         if tunnel_proc[0]:
             try:
                 tunnel_proc[0].terminate()
@@ -782,6 +780,7 @@ def run_aistudio_desktop():
             except Exception:
                 pass
         sys.exit(0)
+    stop_event.set()
     return False
 
 
@@ -789,7 +788,7 @@ if __name__ == "__main__":
     try:
         if run_aistudio_desktop() is False:
             root = tk.Tk()
-            app = MonitoringAppGUI(root)
+            app = AeroCastGUI(root)
             root.mainloop()
     except Exception as e:
         import traceback
@@ -803,7 +802,7 @@ if __name__ == "__main__":
             from tkinter import messagebox
             r = tk.Tk()
             r.withdraw()
-            messagebox.showerror("Error Start MONITORING", f"Aplikasi gagal dibuka:\n\n{err_str}")
+            messagebox.showerror("Error Start AeroCast", f"Aplikasi gagal dibuka:\n\n{err_str}")
             r.destroy()
         except Exception:
             pass

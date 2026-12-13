@@ -1,8 +1,4 @@
-export type AppView = 'remote' | 'host' | 'export';
-
 export type ResolutionPreset = 'low' | 'hd' | 'sd' | 'full';
-
-export type ConnectionMode = 'preview' | 'live';
 
 export type ConnectionState = 'locked' | 'connecting' | 'connected' | 'reconnecting' | 'error';
 
@@ -38,14 +34,6 @@ export interface HostConfig {
   pin: string;
   version: string;
   buildDate: string;
-  activeLinkType: 'lan' | 'tunnel';
-}
-
-export interface RemoteLogEntry {
-  id: string;
-  time: string;
-  action: string;
-  detail: string;
 }
 
 export const RESOLUTION_MAP: Record<ResolutionPreset, { label: string; scale: number; percent: string; desc: string }> = {

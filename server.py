@@ -8,12 +8,14 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, 'w')
 import io
 import time
+import zlib
 import json
 import hmac
 import secrets
 import socket
 import asyncio
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 from typing import Set
 
 import mss
@@ -61,7 +63,7 @@ pyautogui.PAUSE = 0.001
 keyboard_ctrl = KeyboardController()
 ACCESS_PIN = "1234"
 PORT = 8765
-HOST_SECRET = os.environ.get("MONITORING_HOST_TOKEN") or secrets.token_urlsafe(24)
+HOST_SECRET = os.environ.get("AEROCAST_HOST_TOKEN") or os.environ.get("MONITORING_HOST_TOKEN") or secrets.token_urlsafe(24)
 
 app = FastAPI()
 
@@ -115,6 +117,7 @@ def _get_real_ws_ip(websocket: WebSocket) -> str:
 class StreamManager:
     def __init__(self):
         self.active_connections: Set[WebSocket] = set()
+        self._sending: Set[WebSocket] = set()
         self.running = False
         self.sct = None
         self.fps = 25
@@ -122,6 +125,10 @@ class StreamManager:
         self.scale = 0.75
         self.selected_monitor_idx = 1
         self.mon_cache = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._last_sig = None
+        self._last_frame_ts = 0.0
+        self.force_frame = True
         self.refresh_monitor_cache()
 
     def refresh_monitor_cache(self):
@@ -151,10 +158,52 @@ class StreamManager:
                     monitors_info.append({"index": idx, "name": f"Layar {idx}", "w": m["width"], "h": m["height"]})
             return monitors_info
 
+    def _capture_and_encode(self, now: float):
+        if self.sct is None:
+            self.sct = mss.mss()
+        if self.selected_monitor_idx >= len(self.sct.monitors):
+            self.selected_monitor_idx = 1
+            self.refresh_monitor_cache()
+        monitor = self.sct.monitors[self.selected_monitor_idx]
+        sct_img = self.sct.grab(monitor)
+
+        sig = (
+            monitor["width"],
+            monitor["height"],
+            self.scale,
+            self.quality,
+            self.selected_monitor_idx,
+            zlib.crc32(sct_img.bgra),
+        )
+        if not self.force_frame and sig == self._last_sig and (now - self._last_frame_ts) < 1.5:
+            return None
+
+        img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
+        orig_w = monitor["width"]
+        orig_h = monitor["height"]
+        if self.scale != 1.0:
+            target_w = max(1, int(orig_w * self.scale))
+            target_h = max(1, int(orig_h * self.scale))
+            img = img.resize((target_w, target_h), Image.Resampling.BILINEAR)
+
+        buffer = io.BytesIO()
+        img.save(buffer, format="JPEG", quality=self.quality, subsampling=2, optimize=False)
+        self._last_sig = sig
+        self._last_frame_ts = now
+        self.force_frame = False
+        return buffer.getvalue()
+
+    async def _send_one(self, ws: WebSocket, frame_bytes: bytes):
+        try:
+            await asyncio.wait_for(ws.send_bytes(frame_bytes), timeout=1.5)
+        except Exception:
+            self.active_connections.discard(ws)
+        finally:
+            self._sending.discard(ws)
+
     async def start(self):
         self.running = True
-        self.sct = mss.mss()
-        self.refresh_monitor_cache()
+        loop = asyncio.get_running_loop()
         while self.running:
             if not self.active_connections:
                 await asyncio.sleep(0.1)
@@ -162,36 +211,14 @@ class StreamManager:
 
             t_start = time.perf_counter()
             try:
-                if self.selected_monitor_idx >= len(self.sct.monitors):
-                    self.selected_monitor_idx = 1
-                    self.refresh_monitor_cache()
-                monitor = self.sct.monitors[self.selected_monitor_idx]
-                sct_img = self.sct.grab(monitor)
-                img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-
-                # Resolusi fisik asli (tanpa crop)
-                orig_w = monitor["width"]
-                orig_h = monitor["height"]
-
-                # Apply user-selected resolution scale (Low 35%, HD 50%, SD 75%, Full 100%)
-                if self.scale != 1.0:
-                    target_w = max(1, int(orig_w * self.scale))
-                    target_h = max(1, int(orig_h * self.scale))
-                    img = img.resize((target_w, target_h), Image.Resampling.BILINEAR)
-
-                buffer = io.BytesIO()
-                img.save(buffer, format="JPEG", quality=self.quality, optimize=False)
-                frame_bytes = buffer.getvalue()
-
-                dead_sockets = set()
-                for ws in list(self.active_connections):
-                    try:
-                        await ws.send_bytes(frame_bytes)
-                    except Exception:
-                        dead_sockets.add(ws)
-                for dead in dead_sockets:
-                    self.active_connections.discard(dead)
-
+                frame_bytes = await loop.run_in_executor(
+                    self._executor, self._capture_and_encode, t_start
+                )
+                if frame_bytes is not None:
+                    for ws in list(self.active_connections):
+                        if ws not in self._sending:
+                            self._sending.add(ws)
+                            asyncio.create_task(self._send_one(ws, frame_bytes))
             except Exception:
                 pass
 
@@ -234,6 +261,20 @@ async def startup_event():
 # --------------------------------------------------------------------------- #
 # REST endpoints
 # --------------------------------------------------------------------------- #
+def _read_tunnel_url() -> str:
+    base_dir = get_app_dir()
+    try:
+        with open(os.path.join(base_dir, "tunnel.json"), "r", encoding="utf-8") as f:
+            return json.load(f).get("url") or ""
+    except Exception:
+        return ""
+
+
+@app.get("/api/health")
+def health_check():
+    return {"status": "ok", "app": "AeroCast"}
+
+
 @app.get("/api/monitors")
 def get_monitors_list():
     return stream_manager.get_monitors()
@@ -279,10 +320,12 @@ def update_settings(payload: dict):
     """Update stream quality settings from GUI."""
     if "scale" in payload:
         stream_manager.scale = max(0.25, min(1.0, float(payload["scale"])))
+        stream_manager.force_frame = True
     if "fps" in payload:
         stream_manager.fps = max(5, min(60, int(payload["fps"])))
     if "quality" in payload:
         stream_manager.quality = max(20, min(95, int(payload["quality"])))
+        stream_manager.force_frame = True
     return {"status": "ok", "scale": stream_manager.scale, "fps": stream_manager.fps, "quality": stream_manager.quality}
 
 
@@ -299,14 +342,9 @@ def update_pin(payload: dict):
 @app.get("/api/host-info", dependencies=[Depends(verify_host_request)])
 def get_host_info():
     base_dir = get_app_dir()
-    tunnel = None
-    try:
-        with open(os.path.join(base_dir, "tunnel.json"), "r", encoding="utf-8") as f:
-            tunnel = json.load(f).get("url")
-    except Exception:
-        pass
+    tunnel = _read_tunnel_url()
 
-    ver, build_date = "0.0.33", "-"
+    ver, build_date = "0.1.0", "-"
     try:
         with open(os.path.join(base_dir, "VERSION.txt"), "r", encoding="utf-8") as f:
             parts = f.read().strip().split("|", 1)
@@ -356,14 +394,14 @@ def get_host_info():
 def api_check_update():
     import requests
     base_dir = get_app_dir()
-    local_ver = "0.0.31"
+    local_ver = "0.1.0"
     try:
         with open(os.path.join(base_dir, "VERSION.txt"), "r", encoding="utf-8") as f:
             local_ver = f.read().strip().split("|")[0].strip()
     except Exception:
         pass
     try:
-        r = requests.get("https://raw.githubusercontent.com/aizz-SolDev/monitoring-app/main/VERSION.txt", timeout=5)
+        r = requests.get("https://raw.githubusercontent.com/aizz-SolDev/AeroCast/main/VERSION.txt", timeout=5)
         r.raise_for_status()
         remote_ver = r.text.strip().split("|")[0].strip()
         remote_t = tuple(map(int, remote_ver.split(".")))
@@ -376,10 +414,10 @@ def api_check_update():
 @app.post("/api/trigger-update", dependencies=[Depends(verify_host_request)])
 def api_trigger_update():
     import tempfile, subprocess, threading, requests
-    url = "https://github.com/aizz-SolDev/monitoring-app/releases/latest/download/Setup_MONITORING_by_aizztea.exe"
+    url = "https://github.com/aizz-SolDev/AeroCast/releases/latest/download/Setup_AeroCast.exe"
     def _do():
         try:
-            tmp_exe = os.path.join(tempfile.gettempdir(), "Setup_MONITORING_by_aizztea.exe")
+            tmp_exe = os.path.join(tempfile.gettempdir(), "Setup_AeroCast.exe")
             with requests.get(url, stream=True, timeout=60) as resp:
                 resp.raise_for_status()
                 with open(tmp_exe, "wb") as f:
@@ -395,28 +433,33 @@ def api_trigger_update():
     return {"status": "updating"}
 
 
-@app.get("/bg_next.jpg")
-def get_cat_bg():
+@app.get("/logo.png")
+def get_logo_png():
     base_dir = get_app_dir()
-    p = os.path.join(base_dir, "bg_next.jpg")
+    p = os.path.join(base_dir, "logo.png")
     if not os.path.exists(p):
-        p = os.path.join(getattr(sys, '_MEIPASS', base_dir), "bg_next.jpg")
+        p = os.path.join(getattr(sys, '_MEIPASS', base_dir), "logo.png")
     if os.path.exists(p):
-        return FileResponse(p, media_type="image/jpeg")
+        return FileResponse(p, media_type="image/png")
+    return JSONResponse(content={"error": "not found"}, status_code=404)
+
+
+@app.get("/icon.ico")
+@app.get("/favicon.ico")
+def get_icon_ico():
+    base_dir = get_app_dir()
+    p = os.path.join(base_dir, "icon.ico")
+    if not os.path.exists(p):
+        p = os.path.join(getattr(sys, '_MEIPASS', base_dir), "icon.ico")
+    if os.path.exists(p):
+        return FileResponse(p, media_type="image/x-icon")
     return JSONResponse(content={"error": "not found"}, status_code=404)
 
 
 @app.get("/api/endpoints", dependencies=[Depends(verify_host_request)])
 def get_endpoints():
     local = f"http://{get_local_ip()}:{PORT}"
-    tunnel = None
-    try:
-        base_dir = get_app_dir()
-        with open(os.path.join(base_dir, "tunnel.json"), "r", encoding="utf-8") as f:
-            data = json.load(f)
-            tunnel = data.get("url")
-    except Exception:
-        pass
+    tunnel = _read_tunnel_url() or None
     return {"local": local, "tunnel": tunnel}
 
 
@@ -444,6 +487,7 @@ async def websocket_stream(websocket: WebSocket):
         return
 
     sess["sockets"].add(websocket)
+    stream_manager.force_frame = True
     stream_manager.active_connections.add(websocket)
     try:
         while True:
@@ -507,7 +551,11 @@ async def websocket_control(websocket: WebSocket):
                         "ip": real_ip,
                         "sockets": {websocket},
                     }
-                    await websocket.send_text(json.dumps({"status": "auth_ok", "token": session_token}))
+                    await websocket.send_text(json.dumps({
+                        "status": "auth_ok",
+                        "token": session_token,
+                        "tunnel_url": _read_tunnel_url(),
+                    }))
                 else:
                     attempts.append(now)
                     failed_auth_attempts[real_ip] = attempts
@@ -555,6 +603,7 @@ async def websocket_control(websocket: WebSocket):
                     stream_manager.scale = scale_map[key]
                 elif "scale" in data:
                     stream_manager.scale = max(0.25, min(1.0, float(data["scale"])))
+                stream_manager.force_frame = True
                 await websocket.send_text(json.dumps({
                     "status": "resolution_updated",
                     "scale": stream_manager.scale
@@ -568,6 +617,7 @@ async def websocket_control(websocket: WebSocket):
                     if 0 <= idx < len(sct.monitors):
                         stream_manager.selected_monitor_idx = idx
                         stream_manager.refresh_monitor_cache()
+                        stream_manager.force_frame = True
                         await websocket.send_text(json.dumps({"status": "monitor_changed", "index": idx}))
                 continue
 
@@ -677,33 +727,51 @@ async def websocket_audio(websocket: WebSocket):
         await websocket.send_text(header)
 
         stream_active = True
+        audio_queue: asyncio.Queue = asyncio.Queue(maxsize=8)
+
+        def _enqueue(raw_bytes: bytes):
+            if audio_queue.full():
+                try:
+                    audio_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                audio_queue.put_nowait(raw_bytes)
+            except asyncio.QueueFull:
+                pass
+
+        async def _audio_sender():
+            while stream_active:
+                chunk = await audio_queue.get()
+                await websocket.send_bytes(chunk)
+
+        sender_task = asyncio.create_task(_audio_sender())
 
         def audio_callback(indata, frames, time_info, status):
             if not stream_active:
                 return
-            # Convert to 16-bit PCM little-endian bytes
             pcm = (np.clip(indata, -1.0, 1.0) * 32767).astype(np.int16)
-            asyncio.run_coroutine_threadsafe(
-                websocket.send_bytes(pcm.tobytes()), loop
-            )
+            loop.call_soon_threadsafe(_enqueue, pcm.tobytes())
 
-        with sd.InputStream(
-            device=loopback_idx,
-            channels=AUDIO_CHANNELS,
-            samplerate=AUDIO_SAMPLE_RATE,
-            blocksize=AUDIO_CHUNK,
-            dtype='float32',
-            callback=audio_callback,
-        ):
-            while True:
-                try:
-                    msg = await asyncio.wait_for(websocket.receive_text(), timeout=30)
-                    if msg == "stop":
-                        break
-                except asyncio.TimeoutError:
-                    pass
-
-        stream_active = False
+        try:
+            with sd.InputStream(
+                device=loopback_idx,
+                channels=AUDIO_CHANNELS,
+                samplerate=AUDIO_SAMPLE_RATE,
+                blocksize=AUDIO_CHUNK,
+                dtype='float32',
+                callback=audio_callback,
+            ):
+                while True:
+                    try:
+                        msg = await asyncio.wait_for(websocket.receive_text(), timeout=30)
+                        if msg == "stop":
+                            break
+                    except asyncio.TimeoutError:
+                        pass
+        finally:
+            stream_active = False
+            sender_task.cancel()
 
     except WebSocketDisconnect:
         pass
@@ -768,7 +836,7 @@ def handle_key(key_name: str):
 if __name__ == "__main__":
     local_ip = get_local_ip()
     print("\n" + "="*50)
-    print(" [OK] iOS Web Remote Desktop Server")
+    print(" [OK] AeroCast Server")
     print(f" Akses Lokal: http://{local_ip}:{PORT}")
     print(f" Default PIN: {ACCESS_PIN}")
     print("="*50)

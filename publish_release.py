@@ -8,12 +8,12 @@ import sys
 import base64
 import requests
 
-REPO = "aizz-SolDev/monitoring-app"
+REPO = "aizz-SolDev/AeroCast"
 BRANCH = "main"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.join(BASE_DIR, "github_token.txt")
 VERSION_FILE = os.path.join(BASE_DIR, "VERSION.txt")
-INSTALLER_FILE = os.path.join(BASE_DIR, "installer", "Setup_MONITORING_by_aizztea.exe")
+INSTALLER_FILE = os.path.join(BASE_DIR, "installer", "Setup_AeroCast.exe")
 
 
 def get_token():
@@ -42,7 +42,7 @@ def update_version_file(headers):
     sha = r.json().get("sha") if r.status_code == 200 else None
 
     payload = {
-        "message": f"Release v{ver}",
+        "message": f"Release AeroCast v{ver}",
         "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
         "branch": BRANCH,
     }
@@ -75,7 +75,7 @@ def create_and_upload_release(headers, ver):
         payload = {
             "tag_name": tag,
             "target_commitish": BRANCH,
-            "name": f"MONITORING by aizztea {tag}",
+            "name": f"AeroCast v{ver}",
             "body": f"Update otomatis versi {ver}.",
             "draft": False,
             "prerelease": False,
@@ -106,7 +106,7 @@ def create_and_upload_release(headers, ver):
 
 def main():
     if not os.path.exists(VERSION_FILE) or not os.path.exists(INSTALLER_FILE):
-        print("Error: VERSION.txt atau Setup_MONITORING_by_aizztea.exe belum ada.")
+        print("Error: VERSION.txt atau Setup_AeroCast.exe belum ada.")
         sys.exit(1)
 
     token = get_token()

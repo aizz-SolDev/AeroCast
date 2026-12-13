@@ -5,6 +5,10 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), viteSingleFile()],
+  build: {
+    outDir: 'web_dist',
+    emptyOutDir: true,
+  },
   server: {
     port: 3000,
     host: '0.0.0.0',

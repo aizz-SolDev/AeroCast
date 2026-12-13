@@ -13,12 +13,12 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, 'w')
 
-APP_NAME     = "MONITORING by aizztea"
+APP_NAME     = "AeroCast"
 DEFAULT_DIR  = os.path.join(os.environ.get("LOCALAPPDATA", "C:\\Users\\Public"), "Programs", APP_NAME)
-EXE_NAME     = "MONITORING by aizztea.exe"
+EXE_NAME     = "AeroCast.exe"
 ICON_NAME    = "icon.ico"
 
-# Cek mode auto-update: Setup_MONITORING_by_aizztea.exe --auto-update "<target_dir>"
+# Cek mode auto-update: Setup_AeroCast.exe --auto-update "<target_dir>"
 AUTO_UPDATE = "--auto-update" in sys.argv
 TARGET_DIR  = DEFAULT_DIR
 if AUTO_UPDATE:
@@ -78,7 +78,7 @@ class InstallerApp:
         ).pack(pady=(24, 4))
 
         tk.Label(
-            root, text="Remote Desktop dari iPhone & Android",
+            root, text="Remote Screen Mirroring & Control — Smart Auto-Connect",
             font=("Segoe UI", 10), fg="#94a3b8", bg="#0f172a"
         ).pack()
 
@@ -127,6 +127,11 @@ class InstallerApp:
                 # Pastikan proses lama & cloudflared sudah berhenti agar file tidak terkunci
                 subprocess.run(
                     ["taskkill", "/F", "/IM", EXE_NAME],
+                    capture_output=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+                )
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", "MONITORING by aizztea.exe"],
                     capture_output=True,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
                 )

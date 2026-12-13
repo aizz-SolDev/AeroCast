@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
-import { AppView, ConnectedDevice, ConnectionMode, ConnectionState, HostConfig, StreamSettings } from './types';
+import { useEffect, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
+import { ConnectedDevice, ConnectionState, HostConfig, StreamSettings } from './types';
 import { RemoteDeskView } from './components/RemoteDeskView';
 import { HostConsoleView } from './components/HostConsoleView';
 
-const CAT_AVATAR_URL = '/bg_next.jpg';
+const LOGO_URL = '/logo.png';
 
 const urlParams = new URLSearchParams(window.location.search);
 const HOST_TOKEN = urlParams.get('ht') || '';
@@ -19,14 +20,13 @@ if (HOST_TOKEN) {
 }
 
 const INITIAL_HOST_CONFIG: HostConfig = {
-  hostName: 'MONITORING',
+  hostName: 'AeroCast',
   localIp: window.location.hostname || '127.0.0.1',
   port: Number(window.location.port) || 8765,
   tunnelUrl: '',
   pin: '1234',
-  version: '0.0.33',
-  buildDate: '06 Dec 2026',
-  activeLinkType: 'tunnel',
+  version: '0.1.0',
+  buildDate: '13 Dec 2026',
 };
 
 const INITIAL_STREAM_SETTINGS: StreamSettings = {
@@ -42,16 +42,15 @@ const INITIAL_STREAM_SETTINGS: StreamSettings = {
 
 export default function App() {
   const isHost = IS_LOCAL_HOST;
-  const [activeView, setActiveView] = useState<AppView>(isHost ? 'host' : 'remote');
   const [hostConfig, setHostConfig] = useState<HostConfig>(INITIAL_HOST_CONFIG);
   const [streamSettings, setStreamSettings] = useState<StreamSettings>(INITIAL_STREAM_SETTINGS);
   const [devices, setDevices] = useState<ConnectedDevice[]>([]);
 
-  // Remote session state (live mode)
-  const [connectionMode, setConnectionMode] = useState<ConnectionMode>('live');
   const [connectionState, setConnectionState] = useState<ConnectionState>('locked');
   const [liveHostUrl, setLiveHostUrl] = useState<string>(window.location.origin);
-  const [avatarErr, setAvatarErr] = useState<boolean>(false);
+  const [logoErr, setLogoErr] = useState<boolean>(false);
+  const [updateStatus, setUpdateStatus] = useState<'idle' | 'checking' | 'latest' | 'available' | 'updating'>('idle');
+  const [remoteVer, setRemoteVer] = useState<string>('');
 
   useEffect(() => {
     if (!isHost || !HOST_TOKEN) return;
@@ -72,7 +71,6 @@ export default function App() {
           pin: data.pin || prev.pin,
           version: data.version || prev.version,
           buildDate: data.buildDate || prev.buildDate,
-          activeLinkType: data.tunnelUrl ? prev.activeLinkType : 'lan',
         }));
         if (data.settings) {
           setStreamSettings((prev) => ({
@@ -144,7 +142,36 @@ export default function App() {
     }
   };
 
-  // Jika dibuka dari HP atau laptop lain, langsung tampilkan Remote Desk penuh layar
+  const handleCheckUpdate = async () => {
+    setUpdateStatus('checking');
+    try {
+      const res = await fetch('/api/check-update', {
+        headers: { 'X-Host-Token': HOST_TOKEN },
+      });
+      const data = await res.json();
+      if (data.hasUpdate) {
+        setRemoteVer(data.remoteVersion || '');
+        setUpdateStatus('available');
+      } else {
+        setUpdateStatus('latest');
+      }
+    } catch {
+      setUpdateStatus('latest');
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setUpdateStatus('updating');
+    try {
+      await fetch('/api/trigger-update', {
+        method: 'POST',
+        headers: { 'X-Host-Token': HOST_TOKEN },
+      });
+    } catch {
+      setUpdateStatus('available');
+    }
+  };
+
   if (!isHost) {
     return (
       <div className="min-h-dvh bg-[#0B0C0E] text-[#F3F4F6] flex flex-col">
@@ -152,8 +179,6 @@ export default function App() {
           hostConfig={hostConfig}
           streamSettings={streamSettings}
           onUpdateSettings={handleUpdateSettings}
-          connectionMode={connectionMode}
-          setConnectionMode={setConnectionMode}
           connectionState={connectionState}
           setConnectionState={setConnectionState}
           liveHostUrl={liveHostUrl}
@@ -165,68 +190,72 @@ export default function App() {
 
   return (
     <div className="min-h-dvh bg-[#0D0F14] text-[#F3F4F6] flex flex-col">
-      {/* Clean Minimal Utility Top Bar */}
-      <header className="h-14 sticky top-0 z-40 bg-[#0D0F14]/95 backdrop-blur-md border-b border-white/[0.08] px-4 sm:px-6 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="w-7 h-7 rounded-lg overflow-hidden border border-white/[0.12] bg-[#161A23] inline-flex items-center justify-center shrink-0">
-            {!avatarErr ? (
-              <img
-                src={CAT_AVATAR_URL}
-                alt="aizztea"
-                referrerPolicy="no-referrer"
-                onError={() => setAvatarErr(true)}
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <span className="text-[10px] font-bold text-[#9CA3AF]">AZ</span>
-            )}
+      <header className="h-12 sticky top-0 z-40 bg-[#0D0F14]/95 backdrop-blur-md border-b border-white/[0.08] px-4 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {!logoErr ? (
+            <img
+              src={LOGO_URL}
+              alt="AeroCast"
+              onError={() => setLogoErr(true)}
+              className="w-6 h-6 rounded-full shrink-0"
+            />
+          ) : (
+            <span className="w-6 h-6 rounded-full bg-[#161A23] border border-[#00F0FF]/50 inline-flex items-center justify-center text-[10px] font-bold text-[#00F0FF] shrink-0">
+              AC
+            </span>
+          )}
+          <span className="text-sm font-semibold text-[#F3F4F6] tracking-tight truncate">
+            AeroCast
           </span>
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span className="text-sm font-semibold text-[#F3F4F6] truncate">
-              MONITORING by aizztea
-            </span>
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#22C55E]/15 text-[#4ADE80] shrink-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E]" />
-              Aktif
-            </span>
-          </div>
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#22C55E]/15 text-[#4ADE80] shrink-0">
+            <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E]" />
+            Aktif
+          </span>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => setActiveView(activeView === 'host' ? 'remote' : 'host')}
-            className="h-8 px-3 rounded-lg bg-[#161A23] hover:bg-[#1E2330] border border-white/[0.1] text-xs font-medium text-[#E5E7EB] cursor-pointer transition-colors"
-          >
-            {activeView === 'host' ? 'Lihat Tampilan Remote' : 'Kembali ke Pengaturan'}
-          </button>
+          {updateStatus === 'available' ? (
+            <button
+              type="button"
+              onClick={handleInstallUpdate}
+              className="h-8 px-3 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Update ke v{remoteVer}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleCheckUpdate}
+              disabled={updateStatus === 'checking' || updateStatus === 'updating'}
+              className="h-8 px-3 rounded-lg bg-[#161A23] hover:bg-[#1E2330] border border-white/[0.1] text-xs font-medium text-[#E5E7EB] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${
+                  updateStatus === 'checking' || updateStatus === 'updating' ? 'animate-spin' : ''
+                }`}
+              />
+              {updateStatus === 'checking'
+                ? 'Mengecek...'
+                : updateStatus === 'updating'
+                ? 'Memasang...'
+                : updateStatus === 'latest'
+                ? `Terbaru (v${hostConfig.version})`
+                : `v${hostConfig.version}`}
+            </button>
+          )}
         </div>
       </header>
 
       <div className="flex-1">
-        {activeView === 'host' ? (
-          <HostConsoleView
-            hostConfig={hostConfig}
-            hostToken={HOST_TOKEN}
-            onUpdateHostConfig={handleUpdateHostConfig}
-            streamSettings={streamSettings}
-            onUpdateSettings={handleUpdateSettings}
-            devices={devices}
-            onDisconnectDevice={handleDisconnectDevice}
-          />
-        ) : (
-          <RemoteDeskView
-            hostConfig={hostConfig}
-            streamSettings={streamSettings}
-            onUpdateSettings={handleUpdateSettings}
-            connectionMode={connectionMode}
-            setConnectionMode={setConnectionMode}
-            connectionState={connectionState}
-            setConnectionState={setConnectionState}
-            liveHostUrl={liveHostUrl}
-            setLiveHostUrl={setLiveHostUrl}
-          />
-        )}
+        <HostConsoleView
+          hostConfig={hostConfig}
+          onUpdateHostConfig={handleUpdateHostConfig}
+          streamSettings={streamSettings}
+          onUpdateSettings={handleUpdateSettings}
+          devices={devices}
+          onDisconnectDevice={handleDisconnectDevice}
+        />
       </div>
     </div>
   );
